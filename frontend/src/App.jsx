@@ -2287,7 +2287,7 @@ export default function App() {
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
             <span>Live ML Backend Active</span>
           </div>
-          <p className="text-slate-500 text-[10px]">Model: XGBoost V1 | CPCB NAQI</p>
+          <p className="text-slate-500 text-[10px]">Model: XGBoost V3 | CPCB NAQI</p>
         </div>
       </aside>
 
