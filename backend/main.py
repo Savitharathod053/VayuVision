@@ -335,23 +335,30 @@ async def periodic_refresh():
                     refresh_state["weather"]["last_error"] = None
                     print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — SUCCESS — {rows_after} rows (was {rows_before})")
                 else:
+                    stdout_tail = (weather_res.stdout or "").strip()[-500:]
+                    stderr_tail = (weather_res.stderr or "").strip()[-500:]
+                    error_parts = [f"Exit code {weather_res.returncode}"]
+                    if stdout_tail:
+                        error_parts.append(f"stdout: {stdout_tail[-300:]}")
+                    if stderr_tail:
+                        error_parts.append(f"stderr: {stderr_tail[-300:]}")
                     refresh_state["weather"]["status"] = "FAILED"
-                    refresh_state["weather"]["last_error"] = f"Exit code {weather_res.returncode}"
+                    refresh_state["weather"]["last_error"] = " | ".join(error_parts)
                     refresh_state["weather"]["rows"] = rows_after
-                    print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (exit {weather_res.returncode}) — existing data preserved ({rows_after} rows)")
-                    if weather_res.stdout.strip():
-                        print(f"  stdout: {weather_res.stdout.strip()[-500:]}")
-                    if weather_res.stderr.strip():
-                        print(f"  stderr: {weather_res.stderr.strip()[-500:]}")
+                    print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (exit {weather_res.returncode}) — existing data preserved ({rows_after} rows)", flush=True)
+                    if stdout_tail:
+                        print(f"  stdout: {stdout_tail}", flush=True)
+                    if stderr_tail:
+                        print(f"  stderr: {stderr_tail}", flush=True)
             except subprocess.TimeoutExpired:
                 last_weather_check_ts = now_epoch
                 refresh_state["weather"]["status"] = "FAILED"
                 refresh_state["weather"]["last_error"] = "Timeout (60s)"
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (timeout 60s) — existing data preserved")
+                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (timeout 60s) — existing data preserved", flush=True)
             except Exception as e:
                 refresh_state["weather"]["status"] = "FAILED"
-                refresh_state["weather"]["last_error"] = str(e)
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — EXCEPTION: {e}")
+                refresh_state["weather"]["last_error"] = str(e)[:300]
+                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — EXCEPTION: {e}", flush=True)
 
         # --- NASA LANCE AOD Aerosol Refresh (Hourly Cadence) ---
         if now_epoch - last_aerosol_check_ts >= AEROSOL_REFRESH_INTERVAL_SECONDS or last_aerosol_check_ts == 0.0:
@@ -1084,6 +1091,7 @@ def get_data_status():
         "weather_last_refresh": refresh_state["weather"]["last_refresh"],
         "weather_rows": refresh_state["weather"]["rows"],
         "weather_status": refresh_state["weather"]["status"],
+        "weather_last_error": refresh_state["weather"]["last_error"],
         "aerosol_last_refresh": refresh_state["aerosol"]["last_refresh"],
         "aerosol_rows": refresh_state["aerosol"]["rows"],
         "aerosol_status": refresh_state["aerosol"]["status"],
