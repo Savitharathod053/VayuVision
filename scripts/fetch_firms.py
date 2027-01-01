@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 # -----------------------------------------------------------------------------
 # Bounding box: west, south, east, north
 BBOX = "73,27,84,33"
-SOURCE = "VIIRS_SNPP_NRT"
+SOURCE = "VIIRS_NOAA20_NRT"
 BASE_URL = "https://firms.modaps.eosdis.nasa.gov/api/area/csv"
 
 OUTPUT_DIR = Path("data/raw")

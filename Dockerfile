@@ -16,6 +16,7 @@ COPY backend/ ./backend/
 COPY utils/ ./utils/
 COPY models/ ./models/
 COPY data/ ./data/
+COPY scripts/ ./scripts/
 COPY frontend/dist/ ./frontend/dist/
 
 EXPOSE 10000

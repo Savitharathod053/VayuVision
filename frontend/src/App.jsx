@@ -2007,7 +2007,7 @@ export default function App() {
                         <Sparkles className="w-3.5 h-3.5" />
                       </span>
                     </div>
-                    {aerosolData?.has_valid_pass && aerosolData?.delhi_aod !== null ? (
+                    {aerosolData?.has_valid_pass && !aerosolData?.is_stale && aerosolData?.delhi_aod != null ? (
                       <>
                         <div className="flex items-baseline gap-2 mt-2">
                           <span className="text-2xl font-extrabold text-white">
@@ -2025,6 +2025,15 @@ export default function App() {
                           }`}>
                             {aerosolData.delhi_aod >= 1.0 ? 'Significant (>1.0)' : aerosolData.delhi_aod >= 0.5 ? 'Elevated (>0.5)' : 'Moderate (<0.5)'}
                           </span>
+                        </div>
+                      </>
+                    ) : aerosolData?.has_valid_pass && aerosolData?.is_stale ? (
+                      <>
+                        <div className="flex items-baseline gap-2 mt-2">
+                          <span className="text-xl font-bold text-slate-400">Stale Data</span>
+                        </div>
+                        <div className="text-[11px] text-amber-400/90 font-medium mt-1">
+                          Satellite data is stale
                         </div>
                       </>
                     ) : (

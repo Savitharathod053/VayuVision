@@ -1084,6 +1084,27 @@ def get_data_status():
     }
 
 
+AEROSOL_MAX_AGE_HOURS = 48
+
+
+def _parse_iso_utc(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    if value is None or pd.isna(value):
+        return None
+    text = str(value).strip()
+    if not text or text.upper() == "N/A":
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 @app.get("/aerosol", summary="Get Latest NASA LANCE Near-Real-Time Aerosol Optical Depth (AOD)")
 def get_latest_aerosol():
     """
@@ -1101,6 +1122,11 @@ def get_latest_aerosol():
         return {
             "status": "NO_DATA",
             "has_valid_pass": False,
+            "is_live": False,
+            "is_stale": True,
+            "freshness_status": "NO_DATA",
+            "observation_age_hours": None,
+            "max_age_hours": AEROSOL_MAX_AGE_HOURS,
             "timestamp": None,
             "granule_id": None,
             "granule_time_start": None,
@@ -1123,6 +1149,11 @@ def get_latest_aerosol():
             return {
                 "status": "NO_DATA",
                 "has_valid_pass": False,
+                "is_live": False,
+                "is_stale": True,
+                "freshness_status": "NO_DATA",
+                "observation_age_hours": None,
+                "max_age_hours": AEROSOL_MAX_AGE_HOURS,
                 "timestamp": None,
                 "granule_id": None,
                 "granule_time_start": None,
@@ -1207,10 +1238,39 @@ def get_latest_aerosol():
         is_fallback_val = str(last_row.get("is_fallback", "False")).lower() in ["true", "1"]
         valid_count = int(last_row.get("valid_cells_count", 0)) if pd.notna(last_row.get("valid_cells_count")) else 0
         has_valid_pass = valid_count > 0 and (delhi_aod_val is not None or any(g["aod"] is not None for g in grid_list))
+
+        # Compute observation age against granule_time_start (conservative, matches fetcher's 48h limit)
+        obs_dt = _parse_iso_utc(last_row.get("granule_time_start")) or _parse_iso_utc(last_row.get("granule_time_end"))
+        observation_age_hours = None
+        is_stale = True
+        if obs_dt is not None:
+            age_seconds = max(0.0, (datetime.now(timezone.utc) - obs_dt).total_seconds())
+            observation_age_hours = round(age_seconds / 3600.0, 2)
+            is_stale = age_seconds > AEROSOL_MAX_AGE_HOURS * 3600
+
+        if not has_valid_pass:
+            status_val = "NO_PASS"
+            freshness_status = "NO_DATA"
+            is_live = False
+        elif is_stale:
+            status_val = "STALE"
+            freshness_status = "STALE"
+            is_live = False
+            age_label = f"{observation_age_hours:.1f}h old" if observation_age_hours is not None else "age unknown"
+            interp = f"{interp} (STALE: observation is {age_label}, exceeds {AEROSOL_MAX_AGE_HOURS}h freshness limit)"
+        else:
+            status_val = "SUCCESS"
+            freshness_status = "FRESH"
+            is_live = True
         
         return {
-            "status": "SUCCESS" if has_valid_pass else "NO_PASS",
+            "status": status_val,
             "has_valid_pass": has_valid_pass,
+            "is_live": is_live,
+            "is_stale": is_stale,
+            "freshness_status": freshness_status,
+            "observation_age_hours": observation_age_hours,
+            "max_age_hours": AEROSOL_MAX_AGE_HOURS,
             "timestamp": str(last_row.get("fetch_timestamp", "")),
             "granule_id": str(last_row.get("granule_id", "")),
             "granule_time_start": str(last_row.get("granule_time_start", "")),

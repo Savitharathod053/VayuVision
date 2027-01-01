@@ -9,3 +9,4 @@ shap
 gunicorn
 requests
 python-dotenv
+netCDF4

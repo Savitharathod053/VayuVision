@@ -6,7 +6,12 @@ Extracts Delhi NCR (28.5°N, 77.5°E) and the surrounding 3x3 regional grid cell
 Appends valid satellite overpass records to data/raw/aerosol_nrt.csv.
 
 Safety guarantees:
-  - If nighttime/masked (no overpass in 3h slot), logs honestly and skips writing rather than fabricating data.
+  - Queries up to 16 recent granules with a strict 48-hour freshness limit.
+  - Skips clearly nighttime granules (using CMR timestamps) before downloading.
+  - Never appends an observation older than or equal to the latest recorded observation.
+  - Uses an internal time budget (90s) to stay safely inside the backend's 120s timeout.
+  - Downloads via temporary .part files and atomically renames only after full success.
+  - If nighttime/masked (no overpass in window), logs honestly and skips writing rather than fabricating data.
   - Avoids duplicate records for the same granule timestamp.
   - Preserves existing history in data/raw/aerosol_nrt.csv.
 """
@@ -14,8 +19,10 @@ Safety guarantees:
 import os
 import sys
 import csv
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional, Set, Tuple
 import requests
 import numpy as np
 import netCDF4 as nc
@@ -24,10 +31,18 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-TOKEN = os.getenv("EARTHDATA_TOKEN")
+TOKEN = (os.getenv("EARTHDATA_TOKEN") or "").strip()
 RAW_DIR = BASE_DIR / "data" / "raw"
 OUTPUT_CSV = RAW_DIR / "aerosol_nrt.csv"
 TEMP_DOWNLOAD_DIR = RAW_DIR / "temp_granules"
+
+MAX_CMR_GRANULES = 16
+MAX_AGE_HOURS = 48
+TIME_BUDGET_SECONDS = 90  # Safely below backend's 120s subprocess timeout
+# Delhi NCR (~28.6N, 77.2E, UTC+5:30) year-round daylight window (UTC) for optical AOD:
+# keeps 0300/0600/0900/1200 UTC slots and skips clearly nighttime 1500/1800/2100/0000 UTC slots.
+DELHI_DAYLIGHT_START_MINUTES = 1 * 60 + 30   # 01:30 UTC (07:00 IST)
+DELHI_DAYLIGHT_END_MINUTES = 13 * 60 + 0     # 13:00 UTC (18:30 IST)
 
 # 3x3 Grid centered on Delhi NCR (28.5°N, 77.5°E)
 GRID_POINTS = [
@@ -65,16 +80,85 @@ CSV_HEADERS = [
 ]
 
 
-def get_existing_granule_ids() -> set:
-    """Read existing granule IDs to avoid duplicate rows in CSV."""
-    if not OUTPUT_CSV.exists():
-        return set()
+def parse_iso_utc(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() == "N/A":
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
     try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def overlaps_delhi_daylight(start_utc: Optional[datetime], end_utc: Optional[datetime]) -> bool:
+    """
+    Return True if the granule window [start_utc, end_utc) overlaps Delhi NCR
+    daylight hours (01:30-13:00 UTC / 07:00-18:30 IST).
+    Returns True if timestamps are missing so unknown windows are not dropped blindly.
+    """
+    if start_utc is None:
+        return True
+    if end_utc is None or end_utc <= start_utc:
+        end_utc = start_utc + timedelta(hours=3)
+
+    day = start_utc.date()
+    end_day = end_utc.date()
+    while day <= end_day:
+        win_start = datetime(
+            day.year, day.month, day.day,
+            DELHI_DAYLIGHT_START_MINUTES // 60,
+            DELHI_DAYLIGHT_START_MINUTES % 60,
+            tzinfo=timezone.utc,
+        )
+        win_end = datetime(
+            day.year, day.month, day.day,
+            DELHI_DAYLIGHT_END_MINUTES // 60,
+            DELHI_DAYLIGHT_END_MINUTES % 60,
+            tzinfo=timezone.utc,
+        )
+        if start_utc < win_end and end_utc > win_start:
+            return True
+        day += timedelta(days=1)
+    return False
+
+
+def get_existing_history() -> Tuple[Set[str], Optional[datetime]]:
+    """
+    Read existing granule IDs and the latest recorded granule_time_start
+    from aerosol_nrt.csv to prevent duplicates and out-of-order appends.
+    Raises RuntimeError if an existing non-empty CSV cannot be read safely.
+    """
+    if not OUTPUT_CSV.exists() or OUTPUT_CSV.stat().st_size == 0:
+        return set(), None
+    try:
+        granule_ids: Set[str] = set()
+        latest_start: Optional[datetime] = None
         with open(OUTPUT_CSV, "r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            return {row["granule_id"] for row in reader if "granule_id" in row}
-    except Exception:
-        return set()
+            for row in reader:
+                gid = row.get("granule_id")
+                if gid:
+                    granule_ids.add(gid)
+                ts = parse_iso_utc(row.get("granule_time_start"))
+                if ts is not None and (latest_start is None or ts > latest_start):
+                    latest_start = ts
+        return granule_ids, latest_start
+    except Exception as e:
+        raise RuntimeError(f"Could not read existing history from {OUTPUT_CSV.name}: {e}") from e
+
+
+def get_existing_granule_ids() -> set:
+    """Read existing granule IDs to avoid duplicate rows in CSV."""
+    granule_ids, _ = get_existing_history()
+    return granule_ids
 
 
 def fetch_latest_aerosol():
@@ -85,9 +169,22 @@ def fetch_latest_aerosol():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Query NASA CMR for the most recent granules (check top 3 to find most recent valid daytime or latest available)
-    cmr_url = "https://cmr.earthdata.nasa.gov/search/granules.json?short_name=AERDA_L3_VIIRS_MODIS_NRT&sort_key=-start_date&page_size=3"
-    print(f"[Aerosol NRT] Querying NASA CMR: {cmr_url}")
+    now_utc = datetime.now(timezone.utc)
+    cutoff_utc = now_utc - timedelta(hours=MAX_AGE_HOURS)
+    deadline = time.monotonic() + TIME_BUDGET_SECONDS
+
+    try:
+        existing_granules, latest_recorded_start = get_existing_history()
+    except RuntimeError as e:
+        print(f"[Aerosol NRT] ERROR: {e}. Aborting to protect existing data.")
+        sys.exit(1)
+
+    # 1. Query NASA CMR for up to 16 most recent granules (approx. 48 hours of 3h slots)
+    cmr_url = (
+        "https://cmr.earthdata.nasa.gov/search/granules.json"
+        f"?short_name=AERDA_L3_VIIRS_MODIS_NRT&sort_key=-start_date&page_size={MAX_CMR_GRANULES}"
+    )
+    print(f"[Aerosol NRT] Querying NASA CMR (max {MAX_CMR_GRANULES} granules, {MAX_AGE_HOURS}h freshness limit): {cmr_url}")
     try:
         resp = requests.get(cmr_url, timeout=30)
         resp.raise_for_status()
@@ -100,7 +197,11 @@ def fetch_latest_aerosol():
         print("[Aerosol NRT] No granules returned by NASA CMR")
         sys.exit(1)
 
-    existing_granules = get_existing_granule_ids()
+    # Ensure strictly newest-first order by parsed time_start
+    entries.sort(
+        key=lambda e: parse_iso_utc(e.get("time_start")) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
 
     # Priority hierarchy for aerosol retrieval groups:
     # 1. Best Quality: Terra MODIS Combined Dark Target + Deep Blue QF3
@@ -131,7 +232,40 @@ def fetch_latest_aerosol():
     headers = {"Authorization": f"Bearer {TOKEN}"}
 
     for entry in entries:
+        remaining = deadline - time.monotonic()
+        if remaining <= 5:
+            print(f"[Aerosol NRT] Time budget ({TIME_BUDGET_SECONDS}s) reached. Stopping safely to avoid backend timeout.")
+            break
+
         title = entry.get("title")
+        entry_start = parse_iso_utc(entry.get("time_start"))
+        entry_end = parse_iso_utc(entry.get("time_end"))
+
+        # Strict 48-hour freshness limit before downloading
+        if entry_start is None:
+            print(f"[Aerosol NRT] Skipping {title}: missing or unparseable CMR time_start.")
+            continue
+        if entry_start < cutoff_utc:
+            print(
+                f"[Aerosol NRT] Reached granule older than {MAX_AGE_HOURS}h limit "
+                f"({entry_start.isoformat()} < {cutoff_utc.isoformat()}). Stopping search."
+            )
+            break
+
+        # Never inspect/append observations older than or equal to latest recorded observation
+        if latest_recorded_start is not None and entry_start <= latest_recorded_start:
+            print(
+                f"[Aerosol NRT] Granule {entry_start.isoformat()} is older than or equal to latest "
+                f"recorded observation ({latest_recorded_start.isoformat()}). Stopping search."
+            )
+            break
+
+        # Skip clearly nighttime slots over Delhi NCR before downloading
+        if not overlaps_delhi_daylight(entry_start, entry_end):
+            end_str = entry_end.isoformat() if entry_end else "N/A"
+            print(f"[Aerosol NRT] Skipping nighttime granule ({entry_start.isoformat()} -> {end_str}) before download.")
+            continue
+
         download_url = None
         for link in entry.get("links", []):
             href = link.get("href", "")
@@ -143,20 +277,41 @@ def fetch_latest_aerosol():
 
         filename = download_url.split("/")[-1]
         local_nc_path = TEMP_DOWNLOAD_DIR / filename
+        part_path = TEMP_DOWNLOAD_DIR / f"{filename}.part"
 
-        # Download if not present
+        # Download atomically via temporary .part file if not already cached
         if not local_nc_path.exists() or local_nc_path.stat().st_size == 0:
-            print(f"[Aerosol NRT] Downloading granule {filename}...")
+            req_timeout = max(5, min(30, int(deadline - time.monotonic())))
+            print(f"[Aerosol NRT] Downloading granule {filename} (timeout={req_timeout}s)...")
             try:
-                with requests.get(download_url, headers=headers, stream=True, timeout=60) as r:
+                part_path.unlink(missing_ok=True)
+                with requests.get(download_url, headers=headers, stream=True, timeout=req_timeout) as r:
+                    if r.status_code == 401:
+                        raise PermissionError(
+                            "HTTP 401 Unauthorized (check EARTHDATA_TOKEN expiry/validity and authorized apps in Earthdata Login)"
+                        )
                     r.raise_for_status()
-                    with open(local_nc_path, "wb") as f:
+                    expected_len = None
+                    cl_header = r.headers.get("content-length")
+                    if cl_header and cl_header.isdigit():
+                        expected_len = int(cl_header)
+                    bytes_written = 0
+                    with open(part_path, "wb") as f:
                         for chunk in r.iter_content(chunk_size=65536):
+                            if time.monotonic() >= deadline - 2:
+                                raise TimeoutError(f"Exceeded {TIME_BUDGET_SECONDS}s script time budget during download")
                             if chunk:
                                 f.write(chunk)
+                                bytes_written += len(chunk)
+                if bytes_written == 0:
+                    raise ValueError("Downloaded 0 bytes")
+                if expected_len is not None and bytes_written != expected_len:
+                    raise ValueError(f"Incomplete download ({bytes_written}/{expected_len} bytes)")
+                part_path.replace(local_nc_path)
                 print(f"[Aerosol NRT] Download complete: {local_nc_path.stat().st_size / (1024*1024):.2f} MB")
             except Exception as e:
-                print(f"[Aerosol NRT] Failed to download {download_url}: {e}")
+                part_path.unlink(missing_ok=True)
+                print(f"[Aerosol NRT] Failed to download {filename}: {e}")
                 continue
 
         # Open and inspect
@@ -210,6 +365,18 @@ def fetch_latest_aerosol():
                 print(f"  Sensor: {chosen_group} (is_fallback={is_fallback})")
                 print(f"  Valid 3x3 Cells: {valid_count}/9")
                 print(f"  Delhi Center AOD: {extracted_grid.get('aod_28_5_77_5', 'Masked')}")
+
+                # Safety Check: verify NetCDF observation timestamp is fresh and strictly newer
+                obs_start = parse_iso_utc(time_start) or entry_start
+                if obs_start is None or obs_start < cutoff_utc:
+                    print(f"[Aerosol NRT] Granule {filename} observation time ({time_start}) exceeds {MAX_AGE_HOURS}h freshness limit. Skipping append.")
+                    continue
+                if latest_recorded_start is not None and obs_start <= latest_recorded_start:
+                    print(
+                        f"[Aerosol NRT] Granule {filename} ({obs_start.isoformat()}) is older than or equal to "
+                        f"latest recorded observation ({latest_recorded_start.isoformat()}). Skipping append."
+                    )
+                    return True
 
                 # Safety Check: Check if already written
                 if filename in existing_granules:
