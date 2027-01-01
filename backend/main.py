@@ -164,7 +164,8 @@ def get_confidence_bounds(predicted_pm25: float) -> tuple[Optional[float], Optio
 # -----------------------------------------------------------------------------
 FIRMS_CSV_PATH = BASE_DIR / "data" / "raw" / "firms_processed.csv"
 AEROSOL_CSV_PATH = BASE_DIR / "data" / "raw" / "aerosol_nrt.csv"
-REFRESH_INTERVAL_SECONDS = 20 * 60  # 20 minutes (OpenAQ, FIRMS, Weather)
+REFRESH_INTERVAL_SECONDS = 20 * 60  # 20 minutes (OpenAQ, FIRMS)
+WEATHER_REFRESH_INTERVAL_SECONDS = 6 * 60 * 60  # 6 hours (Open-Meteo weather)
 AEROSOL_REFRESH_INTERVAL_SECONDS = 60 * 60  # 60 minutes (1 hour) for NASA LANCE Aerosol
 
 # Global refresh state — read by /data-status endpoint
@@ -208,7 +209,8 @@ def _count_csv_rows(path: Path) -> int:
 
 
 async def periodic_refresh():
-    """Background coroutine: refreshes OpenAQ, FIRMS, and Open-Meteo weather data every 20 minutes,
+    """Background coroutine: refreshes OpenAQ and FIRMS every 20 minutes,
+    Open-Meteo weather data every 6 hours,
     and NASA LANCE AOD aerosol granules every 60 minutes (1 hour).
     
     Safety guarantees:
@@ -224,6 +226,7 @@ async def periodic_refresh():
     """
     # Initial delay: let the API finish starting up before first refresh
     await asyncio.sleep(10)
+    last_weather_check_ts = 0.0
     last_aerosol_check_ts = 0.0
 
     while True:
@@ -308,46 +311,49 @@ async def periodic_refresh():
             refresh_state["firms"]["last_error"] = str(e)
             print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] FIRMS  — EXCEPTION: {e}")
 
-        # --- Open-Meteo Weather Refresh ---
-        rows_before = _count_csv_rows(FORECAST_WEATHER_CSV_PATH)
-        print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — rows before: {rows_before}")
-        try:
-            weather_res = await asyncio.to_thread(
-                subprocess.run,
-                [sys.executable, str(BASE_DIR / "scripts" / "fetch_openmeteo_forecast.py")],
-                capture_output=True,
-                text=True,
-                cwd=str(BASE_DIR),
-                timeout=60
-            )
-            rows_after = _count_csv_rows(FORECAST_WEATHER_CSV_PATH)
-            if weather_res.returncode == 0 and rows_after >= 24:
-                refresh_state["weather"]["last_refresh"] = datetime.now().isoformat(timespec="seconds")
-                refresh_state["weather"]["rows"] = rows_after
-                refresh_state["weather"]["status"] = "SUCCESS"
-                refresh_state["weather"]["last_error"] = None
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — SUCCESS — {rows_after} rows (was {rows_before})")
-            else:
-                refresh_state["weather"]["status"] = "FAILED"
-                refresh_state["weather"]["last_error"] = f"Exit code {weather_res.returncode}"
-                refresh_state["weather"]["rows"] = rows_after
-                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (exit {weather_res.returncode}) — existing data preserved ({rows_after} rows)")
-                if weather_res.stdout.strip():
-                    print(f"  stdout: {weather_res.stdout.strip()[-500:]}")
-                if weather_res.stderr.strip():
-                    print(f"  stderr: {weather_res.stderr.strip()[-500:]}")
-        except subprocess.TimeoutExpired:
-            refresh_state["weather"]["status"] = "FAILED"
-            refresh_state["weather"]["last_error"] = "Timeout (60s)"
-            print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (timeout 60s) — existing data preserved")
-        except Exception as e:
-            refresh_state["weather"]["status"] = "FAILED"
-            refresh_state["weather"]["last_error"] = str(e)
-            print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — EXCEPTION: {e}")
-
-        # --- NASA LANCE AOD Aerosol Refresh (Hourly Cadence) ---
+        # --- Open-Meteo Weather Refresh (6-Hour Cadence) ---
         import time
         now_epoch = time.time()
+        if now_epoch - last_weather_check_ts >= WEATHER_REFRESH_INTERVAL_SECONDS or last_weather_check_ts == 0.0:
+            rows_before = _count_csv_rows(FORECAST_WEATHER_CSV_PATH)
+            print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — rows before: {rows_before} (interval: {WEATHER_REFRESH_INTERVAL_SECONDS // 3600}h)")
+            try:
+                weather_res = await asyncio.to_thread(
+                    subprocess.run,
+                    [sys.executable, str(BASE_DIR / "scripts" / "fetch_openmeteo_forecast.py")],
+                    capture_output=True,
+                    text=True,
+                    cwd=str(BASE_DIR),
+                    timeout=60
+                )
+                rows_after = _count_csv_rows(FORECAST_WEATHER_CSV_PATH)
+                last_weather_check_ts = now_epoch
+                if weather_res.returncode == 0 and rows_after >= 24:
+                    refresh_state["weather"]["last_refresh"] = datetime.now().isoformat(timespec="seconds")
+                    refresh_state["weather"]["rows"] = rows_after
+                    refresh_state["weather"]["status"] = "SUCCESS"
+                    refresh_state["weather"]["last_error"] = None
+                    print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — SUCCESS — {rows_after} rows (was {rows_before})")
+                else:
+                    refresh_state["weather"]["status"] = "FAILED"
+                    refresh_state["weather"]["last_error"] = f"Exit code {weather_res.returncode}"
+                    refresh_state["weather"]["rows"] = rows_after
+                    print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (exit {weather_res.returncode}) — existing data preserved ({rows_after} rows)")
+                    if weather_res.stdout.strip():
+                        print(f"  stdout: {weather_res.stdout.strip()[-500:]}")
+                    if weather_res.stderr.strip():
+                        print(f"  stderr: {weather_res.stderr.strip()[-500:]}")
+            except subprocess.TimeoutExpired:
+                last_weather_check_ts = now_epoch
+                refresh_state["weather"]["status"] = "FAILED"
+                refresh_state["weather"]["last_error"] = "Timeout (60s)"
+                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — FAILED (timeout 60s) — existing data preserved")
+            except Exception as e:
+                refresh_state["weather"]["status"] = "FAILED"
+                refresh_state["weather"]["last_error"] = str(e)
+                print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Weather — EXCEPTION: {e}")
+
+        # --- NASA LANCE AOD Aerosol Refresh (Hourly Cadence) ---
         if now_epoch - last_aerosol_check_ts >= AEROSOL_REFRESH_INTERVAL_SECONDS or last_aerosol_check_ts == 0.0:
             rows_before_aero = _count_csv_rows(AEROSOL_CSV_PATH)
             print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] NASA AOD Aerosol — checking (records before: {rows_before_aero})...")
@@ -384,7 +390,7 @@ async def periodic_refresh():
                 refresh_state["aerosol"]["last_error"] = str(e)
                 print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] NASA AOD Aerosol — EXCEPTION: {e}")
 
-        print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Cycle complete. Next 20m refresh in {REFRESH_INTERVAL_SECONDS // 60} minutes (Aerosol hourly).")
+        print(f"[{datetime.now().isoformat(timespec='seconds')}] [Refresh] Cycle complete. Next 20m refresh in {REFRESH_INTERVAL_SECONDS // 60} minutes (Weather every {WEATHER_REFRESH_INTERVAL_SECONDS // 3600}h, Aerosol every {AEROSOL_REFRESH_INTERVAL_SECONDS // 60}m).")
         print(f"{'='*72}\n")
 
         await asyncio.sleep(REFRESH_INTERVAL_SECONDS)
@@ -406,7 +412,7 @@ async def startup_event():
             ).isoformat(timespec="seconds")
             refresh_state[label]["status"] = "SUCCESS"
     asyncio.create_task(periodic_refresh())
-    print(f"[Backend] Background periodic refresh task scheduled (20m general, 60m aerosol).")
+    print(f"[Backend] Background periodic refresh task scheduled (20m OpenAQ/FIRMS, {WEATHER_REFRESH_INTERVAL_SECONDS // 3600}h weather, {AEROSOL_REFRESH_INTERVAL_SECONDS // 60}m aerosol).")
     print(f"[Backend] Initial data: OpenAQ={refresh_state['openaq']['rows']} rows, FIRMS={refresh_state['firms']['rows']} rows, Weather={refresh_state['weather']['rows']} rows, Aerosol={refresh_state['aerosol']['rows']} rows")
 
 
