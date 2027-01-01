@@ -500,8 +500,10 @@ def normalize_station_name(name: str) -> str:
     clean = re.sub(r'\bncr\b', '', clean, flags=re.IGNORECASE)
     clean = re.sub(r'\bdpcc\b', '', clean, flags=re.IGNORECASE)
     clean = re.sub(r'\bcpcb\b', '', clean, flags=re.IGNORECASE)
-    clean = re.sub(r'[^a-zA-Z0-9]', '', clean).lower()
-    return clean
+    normalized = re.sub(r'[^a-zA-Z0-9]', '', clean).lower()
+    if not normalized:
+        return re.sub(r'[^a-zA-Z0-9]', '', str(name)).lower()
+    return normalized
 
 
 def find_best_station_match(query: str, candidates: List[str]) -> Optional[str]:
